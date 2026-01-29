@@ -1,0 +1,634 @@
+Di seguito trovi un **piano di implementazione “da consegna”**: requisiti, architettura, schema dati, API, ruoli, flussi, acceptance criteria, test e deploy. È scritto per sviluppatori: **task atomici + definizioni precise**. Crealo.
+
+---
+
+# 0) Scope e definizioni
+
+## 0.1 Obiettivo prodotto
+
+Realizzare un **laboratorio web containerizzato** che consenta:
+
+* upload di file (PE e blob binari)
+* calcolo metriche (entropia/byte stats/compressibilità/PE structural)
+* storicizzazione in DB e file storage
+* dashboard (overview, dettaglio, storico, confronto)
+* login, ruoli, auditing minimo
+* deploy su server tramite reverse proxy + TLS
+
+## 0.2 Non-obiettivi (vincoli)
+
+* Nessuna esecuzione/emulazione del codice caricato
+* Nessun “unpacking/decryption” automatico
+* Nessun motore AV / signature engine
+* Nessun ML in questa fase (possibile fase futura)
+
+## 0.3 Entità chiave
+
+* **Sample**: file binario caricato (immutabile, deduplicato via SHA-256)
+* **AnalysisRun**: esecuzione pipeline metriche su un Sample con parametri/versione (immutabile)
+* **MetricSet**: JSON versionato delle metriche prodotte da un AnalysisRun
+* **CompareSession**: confronto tra N AnalysisRun (persistente opzionale)
+
+---
+
+# 1) Architettura (vincolante)
+
+## 1.1 Componenti
+
+* **Frontend**: React (SPA)
+* **Backend API**: FastAPI (Python 3.11+)
+* **DB**: PostgreSQL 15+
+* **Storage file**: filesystem su volume Docker (opzione futura: S3)
+* **Container**: Docker Compose
+
+## 1.2 Pattern di esecuzione analisi
+
+* Upload → crea Sample → crea AnalysisRun in stato `queued`
+* Worker interno (processo separato nel container API o container “worker” dedicato) consuma queue DB e aggiorna `status`
+* API sempre responsiva: l’analisi non blocca la request di upload
+
+**Nota**: per semplicità, usare una tabella “job queue” nel DB + polling worker. Niente Celery/RabbitMQ in MVP.
+
+---
+
+# 2) Modello dati (PostgreSQL) – schema definitivo
+
+## 2.1 Tabelle
+
+### users
+
+* `id` (uuid, pk)
+* `email` (citext, unique, not null)
+* `password_hash` (text, not null)
+* `role` (enum: `admin`, `researcher`, `viewer`)
+* `is_active` (bool, default true)
+* `created_at` (timestamptz)
+* `last_login_at` (timestamptz, nullable)
+
+### samples
+
+* `id` (uuid, pk)
+* `sha256` (char(64), unique, not null)
+* `original_name` (text)
+* `mime_type` (text)
+* `size_bytes` (bigint, not null)
+* `storage_path` (text, not null)  // path interno al volume
+* `uploaded_by` (uuid, fk users.id, nullable)
+* `uploaded_at` (timestamptz)
+* `is_pe` (bool)  // determinato dal parser
+* `pe_machine` (text, nullable)
+* `pe_timestamp` (timestamptz, nullable) // se estratto dal PE header
+* `labels` (jsonb, default '{}'::jsonb) // es. {"dataset":"controlled","tag":["xor"]}
+* `deleted_at` (timestamptz, nullable) // soft delete
+
+### analysis_runs
+
+* `id` (uuid, pk)
+* `sample_id` (uuid, fk samples.id, not null)
+* `requested_by` (uuid, fk users.id, nullable)
+* `status` (enum: `queued`,`running`,`done`,`failed`,`canceled`)
+* `engine_version` (text, not null) // es "1.0.0"
+* `parameters` (jsonb, not null) // es. {"block_size":256,"nonzero_ratio_min":0.5,"sliding_window":false}
+* `started_at` (timestamptz, nullable)
+* `finished_at` (timestamptz, nullable)
+* `error_message` (text, nullable)
+* `metrics` (jsonb, nullable) // MetricSet finale (solo se done)
+* `metrics_hash` (char(64), nullable) // sha256 del JSON per integrità/immutabilità logica
+* `created_at` (timestamptz)
+
+### audit_log (minimo)
+
+* `id` (bigserial, pk)
+* `user_id` (uuid, nullable)
+* `action` (text, not null) // "LOGIN", "UPLOAD", "ANALYSIS_START", "ANALYSIS_DONE", "DELETE_SAMPLE"...
+* `entity_type` (text, nullable) // "sample" | "analysis_run"
+* `entity_id` (uuid, nullable)
+* `meta` (jsonb, default '{}'::jsonb)
+* `created_at` (timestamptz)
+
+### compare_sessions (opzionale ma utile)
+
+* `id` (uuid, pk)
+* `created_by` (uuid, fk users.id)
+* `name` (text)
+* `analysis_run_ids` (uuid[], not null)
+* `created_at` (timestamptz)
+
+## 2.2 Indici (obbligatori)
+
+* `samples(sha256)` unique
+* `analysis_runs(sample_id, created_at desc)`
+* `analysis_runs(status)` per worker
+* `analysis_runs(metrics_hash)` se vuoi dedup metriche future
+* `audit_log(created_at desc)`
+
+---
+
+# 3) Backend – specifica moduli e contratti
+
+## 3.1 Struttura repository (backend)
+
+```
+backend/
+  app/
+    main.py
+    config.py
+    db/
+      session.py
+      models.py
+      migrations/ (Alembic)
+    auth/
+      routes.py
+      service.py
+      schemas.py
+      security.py   (JWT, password hashing)
+    samples/
+      routes.py
+      service.py    (dedup, storage)
+      schemas.py
+    analyses/
+      routes.py
+      service.py    (job orchestration)
+      worker.py     (loop worker)
+      pipeline/
+        entropy.py
+        byte_stats.py
+        compressibility.py
+        pe_struct.py
+        aggregator.py
+      schemas.py
+    compare/
+      routes.py
+      service.py
+      schemas.py
+    audit/
+      service.py
+  tests/
+  pyproject.toml
+```
+
+## 3.2 Pipeline metriche – definizione esatta
+
+### Input
+
+* bytes del file
+* `parameters`:
+
+  * `block_size`: default 256
+  * `nonzero_ratio_min`: default 0.5
+  * `sliding_window`: default false
+  * `sliding_step`: default 64 (solo se sliding true)
+  * `compressor`: default "zlib" (future: lz4)
+
+### Output (MetricSet JSON) – schema minimo vincolante
+
+```json
+{
+  "meta": {
+    "engine_version": "1.0.0",
+    "parameters": {...},
+    "computed_at": "ISO8601"
+  },
+  "file": {
+    "size_bytes": 12345,
+    "sha256": "..."
+  },
+  "entropy": {
+    "block_size": 256,
+    "valid_blocks": 120,
+    "total_blocks": 200,
+    "avg": 6.12,
+    "max": 7.88,
+    "thresholds": {
+      "avg_ref": 6.677,
+      "max_ref": 7.199
+    },
+    "pct_blocks_gt_avg_ref": 0.42,
+    "pct_blocks_gt_max_ref": 0.31,
+    "max_cluster_gt_max_ref_blocks": 14,
+    "series": [
+      {"offset": 0, "h": 5.12, "valid": true},
+      {"offset": 256, "h": 0.21, "valid": false}
+    ]
+  },
+  "byte_stats": {
+    "histogram_256": [0,1,2,...],
+    "chi_square_uniform": 123.45,
+    "ioc": 0.0041,
+    "printable_ratio": 0.12,
+    "serial_correlation": 0.01
+  },
+  "compressibility": {
+    "algorithm": "zlib",
+    "compressed_size_bytes": 11000,
+    "ratio": 0.89
+  },
+  "pe": {
+    "is_pe": true,
+    "machine": "0x014c",
+    "timestamp": 1700000000,
+    "entrypoint_rva": 4096,
+    "sections": [
+      {"name": ".text", "size": 1234, "entropy_avg": 6.9, "entropy_max": 7.3}
+    ],
+    "imports": {
+      "dll_count": 12,
+      "function_count": 120
+    },
+    "overlay": {
+      "present": true,
+      "size_bytes": 4096
+    }
+  }
+}
+```
+
+**Note implementative**
+
+* `entropy.series` è necessario per grafico offset→entropia.
+* `histogram_256` è array 256 int.
+* Campi PE possono essere null/assenti se non PE.
+
+## 3.3 API REST – specifica endpoint
+
+### Auth
+
+* `POST /api/auth/login`
+
+  * body: `{ "email": "...", "password": "..." }`
+  * response: `{ "access_token": "...", "token_type":"bearer", "user": {...} }`
+* `POST /api/auth/logout` (opzionale: blacklist token)
+* `GET /api/auth/me`
+
+### Samples (upload + lista)
+
+* `POST /api/samples/upload`
+
+  * multipart: `file`
+  * query: `analyze=true|false` (default true)
+  * response:
+
+    * sempre: sample summary
+    * se analyze=true: analysis_run summary (status queued)
+* `GET /api/samples`
+
+  * filtri: `q`, `is_pe`, `dataset`, `tag`, `min_entropy_avg`, `max_entropy_avg`
+* `GET /api/samples/{id}`
+* `DELETE /api/samples/{id}` (solo admin, soft-delete)
+
+### Analyses
+
+* `POST /api/analyses`
+
+  * body: `{ "sample_id":"...", "parameters":{...} }`
+  * response: analysis_run summary
+* `GET /api/analyses`
+
+  * filtri: `status`, `sample_id`, `created_from`, `created_to`
+* `GET /api/analyses/{id}`
+
+  * include metrics (se done)
+* `GET /api/analyses/{id}/metrics`
+
+  * restituisce solo MetricSet JSON
+* `POST /api/analyses/{id}/cancel` (se queued/running)
+
+### Compare
+
+* `POST /api/compare`
+
+  * body: `{ "name":"...", "analysis_run_ids":[...] }`
+* `GET /api/compare/{id}`
+* `POST /api/compare/compute`
+
+  * body: `{ "analysis_run_ids":[...] }`
+  * response: JSON con:
+
+    * tabella valori (per metriche chiave)
+    * serie sovrapposte (entropia) normalizzate per offset
+
+### Audit (solo admin)
+
+* `GET /api/audit`
+
+  * filtri: user, action, date range
+
+## 3.4 Regole di autorizzazione (RBAC)
+
+* `viewer`: read-only su samples/analyses/compare (no upload)
+* `researcher`: upload + create analysis + compare
+* `admin`: tutto + gestione utenti + audit
+
+---
+
+# 4) Worker analisi – specifica di esecuzione
+
+## 4.1 Comportamento
+
+Loop continuo:
+
+1. SELECT `analysis_runs` dove `status='queued'` ORDER BY `created_at` LIMIT 1 FOR UPDATE SKIP LOCKED
+2. update `status='running'`, `started_at=now()`
+3. carica bytes dal `samples.storage_path`
+4. esegue pipeline metriche
+5. salva:
+
+   * `metrics` JSONB
+   * `metrics_hash` = sha256(canonical_json(metrics))
+   * `status='done'`, `finished_at=now()`
+6. on exception:
+
+   * `status='failed'`, `error_message`
+
+## 4.2 Canonical JSON
+
+Definire funzione per serializzare JSON con:
+
+* chiavi ordinate
+* nessun whitespace
+* encoding utf-8
+  per garantire `metrics_hash` stabile.
+
+---
+
+# 5) Frontend – specifica UI e flussi
+
+## 5.1 Struttura pagine (vincolante)
+
+* `/login`
+* `/overview`
+* `/upload`
+* `/history` (analyses)
+* `/samples`
+* `/analysis/:id`
+* `/compare`
+* `/admin/users` (solo admin)
+* `/admin/audit` (solo admin)
+
+## 5.2 Componenti UI per sezione
+
+### Upload
+
+* drag&drop + file picker
+* mostra:
+
+  * nome, size
+  * progress
+  * esito: sample creato + job id
+* opzione parametri analisi (accordion “Advanced”):
+
+  * block_size (default 256)
+  * nonzero_ratio_min (default 0.5)
+  * sliding_window (toggle)
+  * sliding_step
+
+### Overview
+
+* KPI cards:
+
+  * total samples
+  * total analyses
+  * % analyses done/failed
+* grafici:
+
+  * distribuzione entropy.avg
+  * distribuzione compressibility.ratio
+* lista ultimi 20 analysis_runs con stato
+
+### Analysis detail
+
+Tabs:
+
+1. **Summary** (card con metriche chiave)
+2. **Entropy**
+
+   * line chart offset→h con soglie
+   * tabella cluster, pct sopra soglie
+3. **Byte stats**
+
+   * histogram chart
+   * chi-square / ioc / printable ratio
+4. **Compressibility**
+5. **PE** (visibile solo se is_pe)
+
+### History
+
+* tabella con:
+
+  * date, file, status, avg/max entropy, tags
+* filtri:
+
+  * status
+  * tag/dataset
+  * range entropy.avg
+  * range date
+
+### Compare
+
+* selezione multipla (checkbox su History o search)
+* output:
+
+  * tabella comparativa metriche chiave
+  * grafico entropia sovrapposto (normalizzazione: same block_size; se diverso, warning e disabilita overlay)
+  * istogrammi sovrapposti (opzionale: solo 2 file alla volta)
+
+---
+
+# 6) Containerizzazione – requisiti e file
+
+## 6.1 docker-compose (servizi)
+
+* `frontend`
+* `api`
+* `worker` (stessa immagine dell’api, comando diverso)
+* `postgres`
+* `reverse-proxy` (Traefik o Nginx)
+
+## 6.2 Volumi
+
+* `db-data` → `/var/lib/postgresql/data`
+* `samples-data` → `/data/samples` (montato su api+worker)
+
+## 6.3 Network
+
+* network interno `lab-net`
+* esporre solo reverse-proxy verso internet
+* api e db NON esposti pubblicamente
+
+---
+
+# 7) Sicurezza minima (obbligatoria)
+
+## 7.1 Upload hardening
+
+* limite dimensione file (config)
+* blocco MIME non affidabile: determinare tipo da magic bytes
+* scanning/AV non richiesto, ma:
+
+  * vietare path traversal (mai usare nome file come path)
+  * storage path derivato da sha256
+* rate limiting su upload/login (a livello reverse proxy o middleware)
+
+## 7.2 JWT
+
+* scadenza access token breve
+* secret via env var
+* password hashing: argon2id o bcrypt (parametri robusti)
+
+## 7.3 Audit
+
+* loggare: login, upload, create analysis, delete sample, admin actions
+
+---
+
+# 8) Migrazioni e versionamento
+
+## 8.1 Alembic
+
+* migrazione iniziale con tutte le tabelle
+* ogni modifica a MetricSet schema ⇒ solo bump `engine_version` e `parameters`, **non migrare colonne**
+
+## 8.2 Engine version
+
+* definire `ENGINE_VERSION` costante nel backend
+* includerla sempre in `metrics.meta.engine_version` e `analysis_runs.engine_version`
+
+---
+
+# 9) Testing – requisiti “di consegna”
+
+## 9.1 Unit test (backend)
+
+* entropia:
+
+  * blocco con tutti zeri → invalid
+  * blocco random → entropy alta (~8)
+  * blocco ASCII ripetitivo → entropy bassa
+* chi-square / ioc: test su input noti
+* compressibility: file random vs file testo
+
+## 9.2 Integration test
+
+* upload → crea sample → crea analysis_run queued
+* worker processa → status done → metrics presenti
+* RBAC: viewer non può upload
+
+## 9.3 Frontend smoke test
+
+* login
+* upload
+* history
+* open analysis detail
+* compare 2 analyses
+
+---
+
+# 10) Deliverable per fase (con acceptance criteria)
+
+## Fase 1 — Fondazioni backend + DB
+
+**Deliverable**
+
+* schema DB + migrazioni
+* auth JWT + RBAC middleware
+* modelli ORM
+* endpoint login/me
+
+**Acceptance**
+
+* admin può creare utenti (anche via seed iniziale)
+* viewer/researcher/admin differenziati in accesso
+
+---
+
+## Fase 2 — Storage + Upload
+
+**Deliverable**
+
+* endpoint upload
+* dedup SHA-256
+* salvataggio file in volume
+* audit UPLOAD
+
+**Acceptance**
+
+* upload stesso file 2 volte ⇒ 1 sample (stesso sha), 2 analysis_run se richiesto
+* path storage non dipende dal filename
+
+---
+
+## Fase 3 — Pipeline metriche + Worker
+
+**Deliverable**
+
+* pipeline completa (entropy/byte_stats/compressibility/pe_struct)
+* worker container
+* endpoint /analyses + /metrics
+
+**Acceptance**
+
+* analysis_run passa queued→running→done
+* metrics JSON conforme schema minimo
+* errore pipeline ⇒ status failed con error_message
+
+---
+
+## Fase 4 — Frontend MVP
+
+**Deliverable**
+
+* login
+* upload
+* overview minimale
+* analysis detail (tab entropy + summary)
+* history (lista analyses)
+
+**Acceptance**
+
+* flusso end-to-end usabile senza strumenti esterni
+* grafico entropia renderizzato correttamente
+
+---
+
+## Fase 5 — Compare + storico avanzato
+
+**Deliverable**
+
+* pagina compare con selezione multipla
+* tabella comparativa + overlay entropia (2 file min)
+* filtri history (status, tag, range entropia)
+
+**Acceptance**
+
+* confronto 2 analyses funziona sempre se stessi parametri block_size
+* se parametri incompatibili ⇒ warning chiaro e overlay disabilitato
+
+---
+
+## Fase 6 — Deploy hardening
+
+# 11) Convenzioni operative (regole per il team)
+
+* Tutti i risultati metriche sono **immutabili**: una volta `done`, non si editano.
+* Se cambia calcolo metriche ⇒ bump `ENGINE_VERSION`.
+* Il frontend non interpreta “malware/non malware”; mostra metriche e confronto.
+* Ogni grafico deve avere:
+
+  * unità
+  * soglie (dove applicabile)
+  * tooltip con offset e valore
+
+---
+
+# 12) Extra opzionali (solo dopo MVP)
+
+* Tagging manuale + dataset manager UI
+* Export report PDF/SVG/CSV
+* Compare session persistenti
+
+---
+
+Note:
+- Struttura il codice in modo che possa essere facilmente esteso con nuove metriche
+- Crea dei test per le varie funzionalità, in modo da poterli eseguire facilmente
+- alla fine della creazione del codice, esegui tutti i test e assicurati che passino
